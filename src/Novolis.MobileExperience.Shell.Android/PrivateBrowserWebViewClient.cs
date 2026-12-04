@@ -28,6 +28,7 @@ internal sealed class PrivateBrowserWebViewClient : WebViewClient
         return HandleNavigation(view, url);
     }
 
+    [Obsolete("Deprecated by Android; prefer IWebResourceRequest overload.")]
     public override bool ShouldOverrideUrlLoading(WebView? view, string? url) =>
         HandleNavigation(view, url);
 

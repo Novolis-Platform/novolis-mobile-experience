@@ -10,6 +10,7 @@
     <RootNamespace>Novolis.MobileExperience.DeviceControl</RootNamespace>
     <AssemblyName>Novolis.MobileExperience.DeviceControl</AssemblyName>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <PublishReadyToRun>false</PublishReadyToRun>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 </Project>
