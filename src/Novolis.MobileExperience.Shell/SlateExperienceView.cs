@@ -708,54 +708,74 @@ public class SlateExperienceView : UserControl
     private Control BuildLiveTileBoard(params Control[] tiles)
     {
         var columns = Bounds.Width >= 900 ? 4 : 2;
-        var board = new Grid
+        var board = CreateLiveTileGrid(columns);
+        var layout = new LiveTileBoardLayout(columns);
+        foreach (var (index, tile) in tiles.Select((tile, index) => (index, tile)))
         {
-            ColumnDefinitions = new ColumnDefinitions(
-                string.Join(",", Enumerable.Repeat("*", columns))),
+            WireTileRoute(tile);
+            layout.Place(board, tile, LiveTileSpan(index, tiles.Length, columns));
+        }
+
+        layout.FinalizeRows(board);
+        StretchLiveTiles(board);
+        return board;
+    }
+
+    private static Grid CreateLiveTileGrid(int columns) =>
+        new()
+        {
+            ColumnDefinitions = new ColumnDefinitions(string.Join(",", Enumerable.Repeat("*", columns))),
             ColumnSpacing = 7,
             RowSpacing = 7,
         };
-        var row = 0;
-        var column = 0;
-        var rowCount = 1;
-        for (var index = 0; index < tiles.Length; index++)
-        {
-            var tile = tiles[index];
-            var span = index == 0 || index >= tiles.Length - 2
-                ? Math.Min(2, columns)
-                : 1;
-            if (column + span > columns)
-            {
-                row++;
-                column = 0;
-            }
 
-            Grid.SetColumn(tile, column);
-            Grid.SetRow(tile, row);
-            Grid.SetColumnSpan(tile, span);
-            WireTileRoute(tile);
-            board.Children.Add(tile);
-            rowCount = Math.Max(rowCount, row + 1);
-            column += span;
-            if (column >= columns)
-            {
-                row++;
-                column = 0;
-            }
-        }
+    private static int LiveTileSpan(int index, int tileCount, int columns) =>
+        index == 0 || index >= tileCount - 2 ? Math.Min(2, columns) : 1;
 
-        for (var index = 0; index < rowCount; index++)
-        {
-            board.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
-        }
-
+    private static void StretchLiveTiles(Panel board)
+    {
         foreach (var tile in board.Children)
         {
             tile.HorizontalAlignment = HorizontalAlignment.Stretch;
             tile.VerticalAlignment = VerticalAlignment.Stretch;
         }
+    }
 
-        return board;
+    private sealed class LiveTileBoardLayout
+    {
+        private readonly int _columns;
+        private int _row;
+        private int _column;
+        private int _rowCount = 1;
+
+        public LiveTileBoardLayout(int columns) => _columns = columns;
+
+        public void Place(Grid board, Control tile, int span)
+        {
+            if (_column + span > _columns)
+            {
+                _row++;
+                _column = 0;
+            }
+
+            Grid.SetColumn(tile, _column);
+            Grid.SetRow(tile, _row);
+            Grid.SetColumnSpan(tile, span);
+            board.Children.Add(tile);
+            _rowCount = Math.Max(_rowCount, _row + 1);
+            _column += span;
+            if (_column >= _columns)
+            {
+                _row++;
+                _column = 0;
+            }
+        }
+
+        public void FinalizeRows(Grid board)
+        {
+            for (var index = 0; index < _rowCount; index++)
+                board.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+        }
     }
 
     private void WireTileRoute(Control tile)

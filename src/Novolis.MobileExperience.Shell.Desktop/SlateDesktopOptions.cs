@@ -21,6 +21,50 @@ public sealed record SlateDesktopOptions(
         return new SlateDesktopOptions(Math.Max(320, width), Math.Max(480, height), navigation);
     }
 
+    private static int ApplyDesktopArg(
+        IReadOnlyList<string> args,
+        int index,
+        ref double width,
+        ref double height,
+        ref SlateNavigationEdge navigation)
+    {
+        switch (args[index].ToLowerInvariant())
+        {
+            case "--width" when TryReadDoubleArg(args, ref index, out var parsedWidth):
+                width = parsedWidth;
+                break;
+            case "--height" when TryReadDoubleArg(args, ref index, out var parsedHeight):
+                height = parsedHeight;
+                break;
+            case "--size" when TryReadStringArg(args, ref index, out var size):
+                ParseSize(size, ref width, ref height);
+                break;
+            case "--edge" when TryReadStringArg(args, ref index, out var edge):
+                navigation = ParseEdge(edge);
+                break;
+        }
+
+        return index;
+    }
+
+    private static bool TryReadDoubleArg(IReadOnlyList<string> args, ref int index, out double value)
+    {
+        value = 0;
+        if (index + 1 >= args.Count || !double.TryParse(args[index + 1], out value))
+            return false;
+        index++;
+        return true;
+    }
+
+    private static bool TryReadStringArg(IReadOnlyList<string> args, ref int index, out string value)
+    {
+        value = string.Empty;
+        if (index + 1 >= args.Count)
+            return false;
+        value = args[++index];
+        return true;
+    }
+
     private static void ParseSize(string value, ref double width, ref double height)
     {
         var parts = value.Split('x', 'X');
