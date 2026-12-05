@@ -16,25 +16,7 @@ public sealed record SlateDesktopOptions(
         var navigation = SlateNavigationEdge.Automatic;
 
         for (var index = 0; index < args.Count; index++)
-        {
-            switch (args[index].ToLowerInvariant())
-            {
-                case "--width" when index + 1 < args.Count &&
-                                   double.TryParse(args[++index], out var parsedWidth):
-                    width = parsedWidth;
-                    break;
-                case "--height" when index + 1 < args.Count &&
-                                    double.TryParse(args[++index], out var parsedHeight):
-                    height = parsedHeight;
-                    break;
-                case "--size" when index + 1 < args.Count:
-                    ParseSize(args[++index], ref width, ref height);
-                    break;
-                case "--edge" when index + 1 < args.Count:
-                    navigation = ParseEdge(args[++index]);
-                    break;
-            }
-        }
+            index = ApplyDesktopArg(args, index, ref width, ref height, ref navigation);
 
         return new SlateDesktopOptions(Math.Max(320, width), Math.Max(480, height), navigation);
     }
