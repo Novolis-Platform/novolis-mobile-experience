@@ -501,9 +501,12 @@ public sealed class MobileUpdateService
         CancellationToken cancellationToken)
     {
         var (trustEntry, trusted) = ResolveApplicationTrust(trust, application);
-        var installedVersion = await ReadInstalledVersionAsync(application.PackageName, options.Serial, cancellationToken)
+        var (installedVersion, reportNotInstalled) = await ReadInstalledStateAsync(
+                application.PackageName,
+                options,
+                cancellationToken)
             .ConfigureAwait(false);
-        if (await ShouldReportNotInstalledAsync(application.PackageName, options, cancellationToken).ConfigureAwait(false))
+        if (reportNotInstalled)
             return (CreateReport(application, installedVersion, "not-installed", trusted, trustEntry), null);
 
         var source = FindApplicationSource(sources, application);
@@ -552,25 +555,15 @@ public sealed class MobileUpdateService
         return (trustEntry, trusted);
     }
 
-    private async Task<string?> ReadInstalledVersionAsync(
-        string packageName,
-        string? serial,
-        CancellationToken cancellationToken)
-    {
-        var installed = await _adb.TryGetPackageInfoAsync(packageName, serial, cancellationToken).ConfigureAwait(false);
-        return installed?.VersionName;
-    }
-
-    private async Task<bool> ShouldReportNotInstalledAsync(
+    private async Task<(string? InstalledVersion, bool ReportNotInstalled)> ReadInstalledStateAsync(
         string packageName,
         MobileUpdateOptions options,
         CancellationToken cancellationToken)
     {
-        if (options.IncludeNotInstalled)
-            return false;
         var installed = await _adb.TryGetPackageInfoAsync(packageName, options.Serial, cancellationToken)
             .ConfigureAwait(false);
-        return installed?.IsInstalled != true;
+        var reportNotInstalled = installed?.IsInstalled != true && !options.IncludeNotInstalled;
+        return (installed?.VersionName, reportNotInstalled);
     }
 
     private static SourceEntry? FindApplicationSource(SourceDocument sources, ApplicationEntry application) =>

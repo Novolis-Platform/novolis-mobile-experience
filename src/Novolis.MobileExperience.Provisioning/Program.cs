@@ -107,54 +107,24 @@ static async Task<int> RunCleanupAsync(IReadOnlyList<string> arguments)
 
 static async Task<int> RunPrivacyAsync(IReadOnlyList<string> arguments)
 {
-    var serial = ReadOption(arguments, "--serial");
-    var outputDirectory = ReadOption(arguments, "--output-directory")
-        ?? Path.Combine(
-            "artifacts",
-            "privacy",
-            DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss"));
-    var privacyProfilePath = ReadOption(arguments, "--privacy-profile")
-        ?? Path.Combine(
-            "devices",
-            "lenovo-tab-m10-x605f",
-            "privacy.json");
-    var networkProfilePath = ReadOption(arguments, "--network-profile")
-        ?? Path.Combine(
-            "devices",
-            "lenovo-tab-m10-x605f",
-            "network.json");
-    var raw = HasFlag(arguments, "--raw");
-    var json = HasFlag(arguments, "--json");
+    var options = ReadPrivacyOptions(arguments);
+    var profiles = await LoadPrivacyProfileRootsAsync(options);
+    var collected = await CollectPrivacyInventoryAsync(options.Serial);
+    if (collected.ErrorCode is { } errorCode)
+        return errorCode;
 
-    using var privacyDocument = JsonDocument.Parse(
-        await File.ReadAllTextAsync(privacyProfilePath));
-    using var networkDocument = JsonDocument.Parse(
-        await File.ReadAllTextAsync(networkProfilePath));
-    var privacyRoot = privacyDocument.RootElement;
-    var networkRoot = networkDocument.RootElement;
-    var adb = new AndroidDebugBridge();
-    var result = await new AndroidDeviceInventoryCollector(adb).CollectAsync(serial);
-    if (!result.Ok || result.Inventory is null)
-    {
-        Console.Error.WriteLine(
-            result.Failure?.Message
-            ?? "Privacy inventory did not produce a device snapshot.");
-        return 1;
-    }
-
-    var inventory = raw
-        ? result.Inventory
-        : AndroidOutputRedactor.RedactInventory(result.Inventory);
-    var policy = ReadPrivacyPolicy(privacyRoot, networkRoot);
-    var packageSets = BuildPackageSets(inventory);
-    var findings = BuildPrivacyFindings(inventory, policy, packageSets);
+    var inventory = options.Raw
+        ? collected.Inventory!
+        : AndroidOutputRedactor.RedactInventory(collected.Inventory!);
+    var policy = ReadPrivacyPolicy(profiles.PrivacyRoot, profiles.NetworkRoot);
+    var findings = BuildPrivacyFindings(inventory, policy, BuildPackageSets(inventory));
     return await WritePrivacyAuditAsync(
         inventory,
-        result.Warnings,
+        collected.Warnings!,
         policy.VpnPackage,
         findings,
-        outputDirectory,
-        json);
+        options.OutputDirectory,
+        options.Json);
 }
 
 static async Task<int> RunUpdatesAsync(IReadOnlyList<string> arguments)
@@ -229,6 +199,81 @@ static async Task<int> RunUpdatesAsync(IReadOnlyList<string> arguments)
     }
 
     return report.Ok ? 0 : 3;
+}
+
+static (bool Apply, bool Raw, bool Json, string? Serial, string OutputDirectory, string ProfilePath) ReadCleanupOptions(
+    IReadOnlyList<string> arguments) =>
+    (
+        HasFlag(arguments, "--apply"),
+        HasFlag(arguments, "--raw"),
+        HasFlag(arguments, "--json"),
+        ReadOption(arguments, "--serial"),
+        ReadOption(arguments, "--output-directory")
+            ?? Path.Combine(
+                "artifacts",
+                "cleanup",
+                DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss")),
+        ReadOption(arguments, "--profile")
+            ?? Path.Combine("devices", "lenovo-tab-m10-x605f", "packages.json"));
+
+static async Task<(
+    int? ErrorCode,
+    AndroidDebugBridge? Adb,
+    AndroidCleanupProfile? Profile,
+    AndroidDeviceInventory? Before,
+    AndroidCleanupPlan? Plan)> PrepareCleanupPlanAsync(
+    (bool Apply, bool Raw, bool Json, string? Serial, string OutputDirectory, string ProfilePath) options)
+{
+    var profile = await AndroidCleanupProfile.LoadAsync(options.ProfilePath);
+    var adb = new AndroidDebugBridge();
+    var beforeResult = await new AndroidDeviceInventoryCollector(adb).CollectAsync(options.Serial);
+    if (!beforeResult.Ok || beforeResult.Inventory is null)
+    {
+        Console.Error.WriteLine(
+            beforeResult.Failure?.Message
+            ?? "Cleanup inventory did not produce a device snapshot.");
+        return (1, null, null, null, null);
+    }
+
+    var plan = AndroidCleanupPlan.Create(beforeResult.Inventory, profile);
+    await WriteCleanupFilesAsync(options.OutputDirectory, beforeResult.Inventory, plan, options.Raw, "before-inventory");
+    return (null, adb, profile, beforeResult.Inventory, plan);
+}
+
+static (bool Raw, bool Json, string? Serial, string OutputDirectory, string PrivacyProfilePath, string NetworkProfilePath) ReadPrivacyOptions(
+    IReadOnlyList<string> arguments) =>
+    (
+        HasFlag(arguments, "--raw"),
+        HasFlag(arguments, "--json"),
+        ReadOption(arguments, "--serial"),
+        ReadOption(arguments, "--output-directory")
+            ?? Path.Combine("artifacts", "privacy", DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss")),
+        ReadOption(arguments, "--privacy-profile")
+            ?? Path.Combine("devices", "lenovo-tab-m10-x605f", "privacy.json"),
+        ReadOption(arguments, "--network-profile")
+            ?? Path.Combine("devices", "lenovo-tab-m10-x605f", "network.json"));
+
+static async Task<(JsonElement PrivacyRoot, JsonElement NetworkRoot)> LoadPrivacyProfileRootsAsync(
+    (bool Raw, bool Json, string? Serial, string OutputDirectory, string PrivacyProfilePath, string NetworkProfilePath) options)
+{
+    using var privacyDocument = JsonDocument.Parse(await File.ReadAllTextAsync(options.PrivacyProfilePath));
+    using var networkDocument = JsonDocument.Parse(await File.ReadAllTextAsync(options.NetworkProfilePath));
+    return (privacyDocument.RootElement.Clone(), networkDocument.RootElement.Clone());
+}
+
+static async Task<(int? ErrorCode, AndroidDeviceInventory? Inventory, IReadOnlyList<string>? Warnings)> CollectPrivacyInventoryAsync(
+    string? serial)
+{
+    var result = await new AndroidDeviceInventoryCollector(new AndroidDebugBridge()).CollectAsync(serial);
+    if (!result.Ok || result.Inventory is null)
+    {
+        Console.Error.WriteLine(
+            result.Failure?.Message
+            ?? "Privacy inventory did not produce a device snapshot.");
+        return (1, null, null);
+    }
+
+    return (null, result.Inventory, result.Warnings);
 }
 
 static int WriteCleanupPreview(AndroidCleanupPlan plan, string outputDirectory, bool json)
