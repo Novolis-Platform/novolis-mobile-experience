@@ -59,6 +59,14 @@ public sealed class GitHubReleaseAssetUpdateSource : IAutoUpdateSource
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(checkpoint);
+        ValidateCheckRequest(request);
+        using var httpRequest = BuildReleasesRequest(checkpoint);
+        using var response = await SendReleasesRequestAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+        return await ParseReleasesResponseAsync(response, request, checkpoint, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ValidateCheckRequest(UpdateRequest request)
+    {
         if (request.ArtifactKind != UpdateArtifactKind.AndroidApk
             || request.Platform != UpdatePlatform.Android)
         {
@@ -66,39 +74,38 @@ public sealed class GitHubReleaseAssetUpdateSource : IAutoUpdateSource
                 "target-unsupported",
                 "Asset-only GitHub sources currently support Android APK requests only.");
         }
+
         if (!RepositoryMatches(request.Repository, _repository))
         {
             throw new UpdateSourceException(
                 "repository-mismatch",
                 "The update request repository does not match the configured source.");
         }
+    }
 
-        using var httpRequest = new HttpRequestMessage(
+    private HttpRequestMessage BuildReleasesRequest(UpdateSourceCheckpoint checkpoint)
+    {
+        var httpRequest = new HttpRequestMessage(
             HttpMethod.Get,
             $"https://api.github.com/repos/{Uri.EscapeDataString(_repository.Owner)}/" +
             $"{Uri.EscapeDataString(_repository.Name)}/releases?per_page=100");
-        httpRequest.Headers.Accept.Add(
-            new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-        httpRequest.Headers.TryAddWithoutValidation(
-            "X-GitHub-Api-Version",
-            "2022-11-28");
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        httpRequest.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
         httpRequest.Headers.UserAgent.ParseAdd(_userAgent);
         if (!string.IsNullOrWhiteSpace(_githubToken))
-        {
-            httpRequest.Headers.Authorization =
-                new AuthenticationHeaderValue("Bearer", _githubToken);
-        }
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _githubToken);
         if (!string.IsNullOrWhiteSpace(checkpoint.ETag))
-        {
-            httpRequest.Headers.TryAddWithoutValidation(
-                "If-None-Match",
-                checkpoint.ETag);
-        }
+            httpRequest.Headers.TryAddWithoutValidation("If-None-Match", checkpoint.ETag);
+        return httpRequest;
+    }
 
-        HttpResponseMessage response;
+    private async Task<HttpResponseMessage> SendReleasesRequestAsync(
+        HttpRequestMessage httpRequest,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            response = await _httpClient.SendAsync(
+            return await _httpClient.SendAsync(
                     httpRequest,
                     HttpCompletionOption.ResponseHeadersRead,
                     cancellationToken)
@@ -115,82 +122,81 @@ public sealed class GitHubReleaseAssetUpdateSource : IAutoUpdateSource
                 "The GitHub release asset source could not be reached.",
                 exception);
         }
+    }
 
-        using (response)
+    private async ValueTask<UpdateSourceResult> ParseReleasesResponseAsync(
+        HttpResponseMessage response,
+        UpdateRequest request,
+        UpdateSourceCheckpoint checkpoint,
+        CancellationToken cancellationToken)
+    {
+        var etag = response.Headers.ETag?.Tag ?? checkpoint.ETag;
+        if (response.StatusCode == HttpStatusCode.NotModified)
+            return new UpdateSourceResult { NotModified = true, ETag = etag };
+        if (!response.IsSuccessStatusCode)
+            throw CreateReleaseListHttpException(response);
+
+        var releaseJson = await ReadBoundedStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
+        return new UpdateSourceResult
         {
-            var etag = response.Headers.ETag?.Tag ?? checkpoint.ETag;
-            if (response.StatusCode == HttpStatusCode.NotModified)
-            {
-                return new UpdateSourceResult
-                {
-                    NotModified = true,
-                    ETag = etag,
-                };
-            }
+            Candidate = SelectBestCandidate(ParseReleases(releaseJson), request),
+            ETag = etag,
+        };
+    }
 
-            if (!response.IsSuccessStatusCode)
-            {
-                var retryAfter = ParseRetryAfter(response);
-                var code = response.StatusCode switch
-                {
-                    HttpStatusCode.NotFound => "release-list-not-found",
-                    HttpStatusCode.Forbidden or (HttpStatusCode)429 => "rate-limited",
-                    >= HttpStatusCode.InternalServerError => "github-unavailable",
-                    _ => $"release-list-http-{(int)response.StatusCode}",
-                };
-                var message = code == "rate-limited"
-                    ? "GitHub temporarily rate-limited release asset checks."
-                    : $"GitHub returned {(int)response.StatusCode} while loading releases.";
-                throw new UpdateSourceException(
-                    code,
-                    message,
-                    retryAfter: retryAfter);
-            }
+    private static UpdateSourceException CreateReleaseListHttpException(HttpResponseMessage response)
+    {
+        var retryAfter = ParseRetryAfter(response);
+        var code = response.StatusCode switch
+        {
+            HttpStatusCode.NotFound => "release-list-not-found",
+            HttpStatusCode.Forbidden or (HttpStatusCode)429 => "rate-limited",
+            >= HttpStatusCode.InternalServerError => "github-unavailable",
+            _ => $"release-list-http-{(int)response.StatusCode}",
+        };
+        var message = code == "rate-limited"
+            ? "GitHub temporarily rate-limited release asset checks."
+            : $"GitHub returned {(int)response.StatusCode} while loading releases.";
+        return new UpdateSourceException(code, message, retryAfter: retryAfter);
+    }
 
-            var releaseJson = await ReadBoundedStringAsync(
-                    response.Content,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            try
-            {
-                using var releases = JsonDocument.Parse(releaseJson);
-                if (releases.RootElement.ValueKind != JsonValueKind.Array)
-                {
-                    throw new UpdateSourceException(
-                        "release-list-invalid",
-                        "GitHub returned a release list that was not an array.");
-                }
-
-                UpdateReleaseCandidate? best = null;
-                foreach (var release in releases.RootElement.EnumerateArray())
-                {
-                    var candidate = ReadCandidate(release, request);
-                    if (candidate is null
-                        || best is not null
-                        && UpdateVersionComparer.Compare(
-                            candidate.Version,
-                            best.Version) <= 0)
-                    {
-                        continue;
-                    }
-
-                    best = candidate;
-                }
-
-                return new UpdateSourceResult
-                {
-                    Candidate = best,
-                    ETag = etag,
-                };
-            }
-            catch (JsonException exception)
+    private static JsonElement ParseReleases(string releaseJson)
+    {
+        try
+        {
+            using var releases = JsonDocument.Parse(releaseJson);
+            if (releases.RootElement.ValueKind != JsonValueKind.Array)
             {
                 throw new UpdateSourceException(
                     "release-list-invalid",
-                    "GitHub returned malformed release metadata.",
-                    exception);
+                    "GitHub returned a release list that was not an array.");
             }
+
+            return releases.RootElement.Clone();
         }
+        catch (JsonException exception)
+        {
+            throw new UpdateSourceException(
+                "release-list-invalid",
+                "GitHub returned malformed release metadata.",
+                exception);
+        }
+    }
+
+    private UpdateReleaseCandidate? SelectBestCandidate(JsonElement releases, UpdateRequest request)
+    {
+        UpdateReleaseCandidate? best = null;
+        foreach (var release in releases.EnumerateArray())
+        {
+            var candidate = ReadCandidate(release, request);
+            if (candidate is null
+                || best is not null
+                && UpdateVersionComparer.Compare(candidate.Version, best.Version) <= 0)
+                continue;
+            best = candidate;
+        }
+
+        return best;
     }
 
     private UpdateReleaseCandidate? ReadCandidate(

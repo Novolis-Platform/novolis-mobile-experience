@@ -10,8 +10,16 @@ internal static class GitHubAuthentication
     /// Reads a token from the process environment or the current user's
     /// authenticated GitHub CLI session without displaying it.
     /// </summary>
-    public static async Task<string?> TryGetTokenAsync(
-        CancellationToken cancellationToken)
+    public static async Task<string?> TryGetTokenAsync(CancellationToken cancellationToken)
+    {
+        var fromEnvironment = ReadEnvironmentToken();
+        if (fromEnvironment is not null)
+            return fromEnvironment;
+
+        return await ReadGitHubCliTokenAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string? ReadEnvironmentToken()
     {
         foreach (var variable in new[] { "GH_TOKEN", "GITHUB_TOKEN" })
         {
@@ -20,19 +28,12 @@ internal static class GitHubAuthentication
                 return value.Trim();
         }
 
-        var startInfo = new ProcessStartInfo("gh")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-        startInfo.ArgumentList.Add("auth");
-        startInfo.ArgumentList.Add("token");
+        return null;
+    }
 
-        using var process = new Process { StartInfo = startInfo };
+    private static async Task<string?> ReadGitHubCliTokenAsync(CancellationToken cancellationToken)
+    {
+        using var process = CreateGitHubCliTokenProcess();
         try
         {
             if (!process.Start())
@@ -43,8 +44,7 @@ internal static class GitHubAuthentication
             return null;
         }
 
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         try
         {
@@ -52,9 +52,7 @@ internal static class GitHubAuthentication
             _ = process.StandardError.ReadToEndAsync(timeout.Token);
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
             var token = await output.ConfigureAwait(false);
-            return process.ExitCode == 0 && !string.IsNullOrWhiteSpace(token)
-                ? token.Trim()
-                : null;
+            return process.ExitCode == 0 && !string.IsNullOrWhiteSpace(token) ? token.Trim() : null;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -66,6 +64,22 @@ internal static class GitHubAuthentication
             TryStop(process);
             return null;
         }
+    }
+
+    private static Process CreateGitHubCliTokenProcess()
+    {
+        var startInfo = new ProcessStartInfo("gh")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        startInfo.ArgumentList.Add("auth");
+        startInfo.ArgumentList.Add("token");
+        return new Process { StartInfo = startInfo };
     }
 
     private static void TryStop(Process process)

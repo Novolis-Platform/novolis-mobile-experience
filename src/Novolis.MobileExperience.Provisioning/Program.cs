@@ -59,19 +59,8 @@ static async Task<int> RunInventoryAsync(IReadOnlyList<string> arguments)
 
 static async Task<int> RunCleanupAsync(IReadOnlyList<string> arguments)
 {
-    var serial = ReadOption(arguments, "--serial");
-    var profilePath = ReadOption(arguments, "--profile")
-        ?? Path.Combine("devices", "lenovo-tab-m10-x605f", "packages.json");
-    var outputDirectory = ReadOption(arguments, "--output-directory")
-        ?? Path.Combine(
-            "artifacts",
-            "cleanup",
-            DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss"));
-    var apply = HasFlag(arguments, "--apply");
-    var raw = HasFlag(arguments, "--raw");
-    var json = HasFlag(arguments, "--json");
-
-    if (apply && !HasFlag(arguments, "--yes"))
+    var options = ReadCleanupOptions(arguments);
+    if (options.Apply && !HasFlag(arguments, "--yes"))
     {
         Console.Error.WriteLine(
             "Cleanup apply requires both --apply and --yes. " +
@@ -79,147 +68,41 @@ static async Task<int> RunCleanupAsync(IReadOnlyList<string> arguments)
         return 2;
     }
 
-    var profile = await AndroidCleanupProfile.LoadAsync(profilePath);
-    var adb = new AndroidDebugBridge();
-    var beforeResult = await new AndroidDeviceInventoryCollector(adb).CollectAsync(serial);
-    if (!beforeResult.Ok || beforeResult.Inventory is null)
-    {
-        Console.Error.WriteLine(
-            beforeResult.Failure?.Message
-            ?? "Cleanup inventory did not produce a device snapshot.");
-        return 1;
-    }
+    var prepared = await PrepareCleanupPlanAsync(options);
+    if (prepared.ErrorCode is { } errorCode)
+        return errorCode;
 
-    var before = beforeResult.Inventory;
-    var plan = AndroidCleanupPlan.Create(before, profile);
-    await WriteCleanupFilesAsync(outputDirectory, before, plan, raw, "before-inventory");
+    if (!options.Apply)
+        return WriteCleanupPreview(prepared.Plan!, options.OutputDirectory, options.Json);
 
-    if (!apply)
-    {
-        var preview = new
-        {
-            ok = true,
-            mode = "preview",
-            outputDirectory = Path.GetFullPath(outputDirectory),
-            removals = plan.Removals.Select(ToCleanupPayload).ToArray(),
-            reviewRequired = plan.ReviewRequired
-                .Select(ToCleanupPayload)
-                .ToArray(),
-        };
-        if (json)
-            Console.WriteLine(JsonSerializer.Serialize(preview, JsonOptions()));
-        else
-            WriteCleanupSummary(plan, outputDirectory);
-        return 0;
-    }
-
-    if (!profile.DestructiveActionsEnabled)
-    {
-        Console.Error.WriteLine(
-            "The cleanup profile does not enable destructive actions.");
-        return 2;
-    }
-
-    if (before.Accounts.AccountCount != 0)
-    {
-        Console.Error.WriteLine(
-            "Cleanup refuses to proceed while Android accounts are configured.");
-        return 2;
-    }
-
-    var missingRetained = profile.RetainedPackages
-        .Where(package => !before.Packages.Any(
-            installed => string.Equals(
-                installed.PackageName,
-                package,
-                StringComparison.Ordinal)))
-        .ToArray();
-    if (missingRetained.Length > 0)
-    {
-        Console.Error.WriteLine(
-            "Required retained packages are missing: "
-            + string.Join(", ", missingRetained));
-        return 2;
-    }
-
-    if (!string.IsNullOrWhiteSpace(profile.HomeActivity))
-    {
-        var home = await SetAndVerifyHomeActivityAsync(
-            adb,
-            profile.HomeActivity,
-            serial);
-        if (!home.Ok)
-        {
-            Console.Error.WriteLine(home.Failure);
-            return 1;
-        }
-
-        Console.WriteLine($"HOME activity set: {profile.HomeActivity}");
-    }
+    var applyBlock = await TryValidateCleanupApplyAsync(
+        prepared.Profile!,
+        prepared.Before!,
+        prepared.Adb!,
+        options.Serial);
+    if (applyBlock is not null)
+        return applyBlock.Value;
 
     var execution = await AndroidCleanupExecutor.ExecuteAsync(
-        adb,
-        plan,
-        outputDirectory,
-        serial);
+        prepared.Adb!,
+        prepared.Plan!,
+        options.OutputDirectory,
+        options.Serial);
     if (!execution.Ok)
     {
         Console.Error.WriteLine(execution.Failure ?? "Cleanup failed.");
         return 1;
     }
 
-    var afterResult = await new AndroidDeviceInventoryCollector(adb).CollectAsync(serial);
-    if (!afterResult.Ok || afterResult.Inventory is null)
-    {
-        Console.Error.WriteLine(
-            afterResult.Failure?.Message
-            ?? "Cleanup completed but the after-inventory failed.");
-        return 1;
-    }
-
-    var after = afterResult.Inventory;
-    await WriteCleanupFilesAsync(outputDirectory, after, plan, raw, "after-inventory");
-    var missingRetainedAfter = profile.RetainedPackages
-        .Where(package => !after.Packages.Any(
-            installed => string.Equals(
-                installed.PackageName,
-                package,
-                StringComparison.Ordinal)))
-        .ToArray();
-    if (missingRetainedAfter.Length > 0)
-    {
-        Console.Error.WriteLine(
-            "Cleanup completed, but retained packages are missing afterward: "
-            + string.Join(", ", missingRetainedAfter));
-        return 1;
-    }
-
-    var applied = new
-    {
-        ok = true,
-        mode = "applied",
-        outputDirectory = Path.GetFullPath(outputDirectory),
-        removedPackages = execution.RemovedPackages,
-        backups = execution.Backups,
-        systemImageEvidence = execution.SystemImageEvidence,
-        removedDeviceAdminComponents = execution.RemovedDeviceAdminComponents,
-    };
-    if (json)
-        Console.WriteLine(JsonSerializer.Serialize(applied, JsonOptions()));
-    else
-    {
-        Console.WriteLine(
-            $"Removed {execution.RemovedPackages.Count} audited packages.");
-        Console.WriteLine($"Evidence: {Path.GetFullPath(outputDirectory)}");
-        foreach (var backup in execution.Backups)
-            Console.WriteLine($"Backup: {backup}");
-        foreach (var evidence in execution.SystemImageEvidence)
-            Console.WriteLine(
-                $"System-image recovery: {evidence.PackageName} — " +
-                evidence.RecoveryCommand);
-    }
-
-    return 0;
+    return await FinishCleanupApplyAsync(
+        prepared.Adb!,
+        prepared.Profile!,
+        prepared.Plan!,
+        options.OutputDirectory,
+        options.Raw,
+        options.Json,
+        options.Serial,
+        execution);
 }
 
 static async Task<int> RunPrivacyAsync(IReadOnlyList<string> arguments)
@@ -262,145 +145,16 @@ static async Task<int> RunPrivacyAsync(IReadOnlyList<string> arguments)
     var inventory = raw
         ? result.Inventory
         : AndroidOutputRedactor.RedactInventory(result.Inventory);
-    var requiredAccountCount = ReadInt(
-        privacyRoot,
-        "requiredAccountCount",
-        0);
-    var vpnPackage = ReadObjectString(
-        networkRoot,
-        "vpn",
-        "requiredPackage")
-        ?? ReadObjectString(privacyRoot, "vpn", "packageName")
-        ?? "com.nordvpn.android";
-    var requiredPackages = ReadStringArray(
-        privacyRoot,
-        "packagePolicy",
-        "requiredPackages");
-    var forbiddenPackages = ReadStringArray(
-        privacyRoot,
-        "packagePolicy",
-        "forbiddenPackages");
-    var presentPackages = inventory.Packages
-        .Select(package => package.PackageName)
-        .ToHashSet(StringComparer.Ordinal);
-    var enabledPackages = inventory.Packages
-        .Where(package => package.IsEnabled)
-        .Select(package => package.PackageName)
-        .ToHashSet(StringComparer.Ordinal);
-    var findings = new List<AndroidPrivacyFinding>();
-
-    AddFinding(
+    var policy = ReadPrivacyPolicy(privacyRoot, networkRoot);
+    var packageSets = BuildPackageSets(inventory);
+    var findings = BuildPrivacyFindings(inventory, policy, packageSets);
+    return await WritePrivacyAuditAsync(
+        inventory,
+        result.Warnings,
+        policy.VpnPackage,
         findings,
-        "accounts",
-        inventory.Accounts.AccountCount == requiredAccountCount,
-        $"Expected {requiredAccountCount} configured accounts; " +
-        $"observed {inventory.Accounts.AccountCount}.");
-    foreach (var package in requiredPackages)
-    {
-        AddFinding(
-            findings,
-            $"required-package:{package}",
-            enabledPackages.Contains(package),
-            enabledPackages.Contains(package)
-                ? $"Required package {package} is installed and enabled."
-                : $"Required package {package} is missing or disabled.");
-    }
-
-    foreach (var package in forbiddenPackages)
-    {
-        AddFinding(
-            findings,
-            $"forbidden-package:{package}",
-            !presentPackages.Contains(package),
-            presentPackages.Contains(package)
-                ? $"Forbidden package {package} is still visible to Android user 0."
-                : $"Forbidden package {package} is absent for Android user 0.");
-    }
-
-    var nordEnabled = enabledPackages.Contains(vpnPackage);
-    var vpnConfigured = string.Equals(
-        inventory.Network.AlwaysOnVpnPackage,
-        vpnPackage,
-        StringComparison.Ordinal);
-    var vpnActive = inventory.Network.ActiveNetworkIsVpn;
-    AddFinding(
-        findings,
-        "nordvpn-enabled",
-        nordEnabled,
-        nordEnabled
-            ? "NordVPN is installed and enabled."
-            : "NordVPN is missing or disabled.");
-    AddFinding(
-        findings,
-        "vpn-configured",
-        vpnConfigured,
-        vpnConfigured
-            ? "NordVPN is selected as Android's always-on VPN."
-            : "NordVPN is not configured as Android's always-on VPN.");
-    AddFinding(
-        findings,
-        "vpn-active",
-        vpnActive,
-        vpnActive
-            ? "The active default network is a VPN transport."
-            : "The active default network is not a VPN transport.");
-
-    var lockdownRequired = ReadBool(
-        networkRoot,
-        "vpn",
-        "lockdownRecommended");
-    if (lockdownRequired)
-    {
-        AddFinding(
-            findings,
-            "vpn-lockdown",
-            inventory.Network.AlwaysOnVpnLockdown,
-            inventory.Network.AlwaysOnVpnLockdown
-                ? "Android VPN lockdown is enabled."
-                : "Android VPN lockdown is not enabled.");
-    }
-
-    var failures = findings
-        .Where(finding => !finding.Ok)
-        .ToArray();
-    var audit = new
-    {
-        ok = failures.Length == 0,
-        collectedAtUtc = inventory.CollectedAtUtc,
-        device = inventory.Device,
-        accounts = inventory.Accounts,
-        network = inventory.Network,
-        nordVpnPackage = vpnPackage,
-        findings,
-        remediation = new[]
-        {
-            "Complete NordVPN sign-in and approve Android VPN consent on the tablet.",
-            "Select NordVPN as always-on VPN and enable lockdown after the tunnel is verified.",
-            "Do not treat package presence as proof that a VPN tunnel is active.",
-        },
-        warnings = result.Warnings,
-    };
-    var directory = Path.GetFullPath(outputDirectory);
-    Directory.CreateDirectory(directory);
-    var outputPath = Path.Combine(directory, "privacy-audit.json");
-    await File.WriteAllTextAsync(
-        outputPath,
-        JsonSerializer.Serialize(audit, JsonOptions()));
-    if (json)
-        Console.WriteLine(JsonSerializer.Serialize(audit, JsonOptions()));
-    else
-    {
-        Console.WriteLine($"Privacy audit: {(audit.ok ? "PASS" : "ATTENTION REQUIRED")}");
-        foreach (var finding in findings)
-            Console.WriteLine(
-                $"  {(finding.Ok ? "PASS" : "FAIL")} " +
-                $"{finding.Id}: {finding.Message}");
-        Console.WriteLine($"Evidence: {outputPath}");
-        foreach (var warning in result.Warnings)
-            Console.WriteLine($"warning: {warning}");
-    }
-
-    return audit.ok ? 0 : 3;
+        outputDirectory,
+        json);
 }
 
 static async Task<int> RunUpdatesAsync(IReadOnlyList<string> arguments)
@@ -475,6 +229,277 @@ static async Task<int> RunUpdatesAsync(IReadOnlyList<string> arguments)
     }
 
     return report.Ok ? 0 : 3;
+}
+
+static int WriteCleanupPreview(AndroidCleanupPlan plan, string outputDirectory, bool json)
+{
+    var preview = new
+    {
+        ok = true,
+        mode = "preview",
+        outputDirectory = Path.GetFullPath(outputDirectory),
+        removals = plan.Removals.Select(ToCleanupPayload).ToArray(),
+        reviewRequired = plan.ReviewRequired.Select(ToCleanupPayload).ToArray(),
+    };
+    if (json)
+        Console.WriteLine(JsonSerializer.Serialize(preview, JsonOptions()));
+    else
+        WriteCleanupSummary(plan, outputDirectory);
+    return 0;
+}
+
+static async Task<int?> TryValidateCleanupApplyAsync(
+    AndroidCleanupProfile profile,
+    AndroidDeviceInventory before,
+    AndroidDebugBridge adb,
+    string? serial)
+{
+    if (!profile.DestructiveActionsEnabled)
+    {
+        Console.Error.WriteLine("The cleanup profile does not enable destructive actions.");
+        return 2;
+    }
+
+    if (before.Accounts.AccountCount != 0)
+    {
+        Console.Error.WriteLine(
+            "Cleanup refuses to proceed while Android accounts are configured.");
+        return 2;
+    }
+
+    var missingRetained = FindMissingRetainedPackages(profile, before);
+    if (missingRetained.Length > 0)
+    {
+        Console.Error.WriteLine(
+            "Required retained packages are missing: " + string.Join(", ", missingRetained));
+        return 2;
+    }
+
+    if (string.IsNullOrWhiteSpace(profile.HomeActivity))
+        return null;
+
+    var home = await SetAndVerifyHomeActivityAsync(adb, profile.HomeActivity, serial);
+    if (!home.Ok)
+    {
+        Console.Error.WriteLine(home.Failure);
+        return 1;
+    }
+
+    Console.WriteLine($"HOME activity set: {profile.HomeActivity}");
+    return null;
+}
+
+static string[] FindMissingRetainedPackages(
+    AndroidCleanupProfile profile,
+    AndroidDeviceInventory inventory) =>
+    profile.RetainedPackages
+        .Where(package => !inventory.Packages.Any(installed =>
+            string.Equals(installed.PackageName, package, StringComparison.Ordinal)))
+        .ToArray();
+
+static async Task<int> FinishCleanupApplyAsync(
+    AndroidDebugBridge adb,
+    AndroidCleanupProfile profile,
+    AndroidCleanupPlan plan,
+    string outputDirectory,
+    bool raw,
+    bool json,
+    string? serial,
+    AndroidCleanupExecution execution)
+{
+    var afterResult = await new AndroidDeviceInventoryCollector(adb).CollectAsync(serial);
+    if (!afterResult.Ok || afterResult.Inventory is null)
+    {
+        Console.Error.WriteLine(
+            afterResult.Failure?.Message
+            ?? "Cleanup completed but the after-inventory failed.");
+        return 1;
+    }
+
+    var after = afterResult.Inventory;
+    await WriteCleanupFilesAsync(outputDirectory, after, plan, raw, "after-inventory");
+    var missingRetainedAfter = FindMissingRetainedPackages(profile, after);
+    if (missingRetainedAfter.Length > 0)
+    {
+        Console.Error.WriteLine(
+            "Cleanup completed, but retained packages are missing afterward: "
+            + string.Join(", ", missingRetainedAfter));
+        return 1;
+    }
+
+    var applied = new
+    {
+        ok = true,
+        mode = "applied",
+        outputDirectory = Path.GetFullPath(outputDirectory),
+        removedPackages = execution.RemovedPackages,
+        backups = execution.Backups,
+        systemImageEvidence = execution.SystemImageEvidence,
+        removedDeviceAdminComponents = execution.RemovedDeviceAdminComponents,
+    };
+    if (json)
+        Console.WriteLine(JsonSerializer.Serialize(applied, JsonOptions()));
+    else
+    {
+        Console.WriteLine($"Removed {execution.RemovedPackages.Count} audited packages.");
+        Console.WriteLine($"Evidence: {Path.GetFullPath(outputDirectory)}");
+        foreach (var backup in execution.Backups)
+            Console.WriteLine($"Backup: {backup}");
+        foreach (var evidence in execution.SystemImageEvidence)
+            Console.WriteLine(
+                $"System-image recovery: {evidence.PackageName} — {evidence.RecoveryCommand}");
+    }
+
+    return 0;
+}
+
+static (int RequiredAccountCount, string VpnPackage, IReadOnlyList<string> RequiredPackages, IReadOnlyList<string> ForbiddenPackages, bool LockdownRequired) ReadPrivacyPolicy(
+    JsonElement privacyRoot,
+    JsonElement networkRoot) =>
+    (
+        ReadInt(privacyRoot, "requiredAccountCount", 0),
+        ReadObjectString(networkRoot, "vpn", "requiredPackage")
+            ?? ReadObjectString(privacyRoot, "vpn", "packageName")
+            ?? "com.nordvpn.android",
+        ReadStringArray(privacyRoot, "packagePolicy", "requiredPackages"),
+        ReadStringArray(privacyRoot, "packagePolicy", "forbiddenPackages"),
+        ReadBool(networkRoot, "vpn", "lockdownRecommended"));
+
+static (HashSet<string> PresentPackages, HashSet<string> EnabledPackages) BuildPackageSets(
+    AndroidDeviceInventory inventory) =>
+    (
+        inventory.Packages.Select(package => package.PackageName).ToHashSet(StringComparer.Ordinal),
+        inventory.Packages.Where(package => package.IsEnabled)
+            .Select(package => package.PackageName)
+            .ToHashSet(StringComparer.Ordinal));
+
+static List<AndroidPrivacyFinding> BuildPrivacyFindings(
+    AndroidDeviceInventory inventory,
+    (int RequiredAccountCount, string VpnPackage, IReadOnlyList<string> RequiredPackages, IReadOnlyList<string> ForbiddenPackages, bool LockdownRequired) policy,
+    (HashSet<string> PresentPackages, HashSet<string> EnabledPackages) packageSets)
+{
+    var findings = new List<AndroidPrivacyFinding>();
+    AddFinding(
+        findings,
+        "accounts",
+        inventory.Accounts.AccountCount == policy.RequiredAccountCount,
+        $"Expected {policy.RequiredAccountCount} configured accounts; " +
+        $"observed {inventory.Accounts.AccountCount}.");
+    foreach (var package in policy.RequiredPackages)
+    {
+        AddFinding(
+            findings,
+            $"required-package:{package}",
+            packageSets.EnabledPackages.Contains(package),
+            packageSets.EnabledPackages.Contains(package)
+                ? $"Required package {package} is installed and enabled."
+                : $"Required package {package} is missing or disabled.");
+    }
+
+    foreach (var package in policy.ForbiddenPackages)
+    {
+        AddFinding(
+            findings,
+            $"forbidden-package:{package}",
+            !packageSets.PresentPackages.Contains(package),
+            packageSets.PresentPackages.Contains(package)
+                ? $"Forbidden package {package} is still visible to Android user 0."
+                : $"Forbidden package {package} is absent for Android user 0.");
+    }
+
+    AddVpnFindings(findings, inventory, policy, packageSets.EnabledPackages);
+    return findings;
+}
+
+static void AddVpnFindings(
+    ICollection<AndroidPrivacyFinding> findings,
+    AndroidDeviceInventory inventory,
+    (int RequiredAccountCount, string VpnPackage, IReadOnlyList<string> RequiredPackages, IReadOnlyList<string> ForbiddenPackages, bool LockdownRequired) policy,
+    HashSet<string> enabledPackages)
+{
+    var nordEnabled = enabledPackages.Contains(policy.VpnPackage);
+    var vpnConfigured = string.Equals(
+        inventory.Network.AlwaysOnVpnPackage,
+        policy.VpnPackage,
+        StringComparison.Ordinal);
+    AddFinding(
+        findings,
+        "nordvpn-enabled",
+        nordEnabled,
+        nordEnabled
+            ? "NordVPN is installed and enabled."
+            : "NordVPN is missing or disabled.");
+    AddFinding(
+        findings,
+        "vpn-configured",
+        vpnConfigured,
+        vpnConfigured
+            ? "NordVPN is selected as Android's always-on VPN."
+            : "NordVPN is not configured as Android's always-on VPN.");
+    AddFinding(
+        findings,
+        "vpn-active",
+        inventory.Network.ActiveNetworkIsVpn,
+        inventory.Network.ActiveNetworkIsVpn
+            ? "The active default network is a VPN transport."
+            : "The active default network is not a VPN transport.");
+    if (!policy.LockdownRequired)
+        return;
+
+    AddFinding(
+        findings,
+        "vpn-lockdown",
+        inventory.Network.AlwaysOnVpnLockdown,
+        inventory.Network.AlwaysOnVpnLockdown
+            ? "Android VPN lockdown is enabled."
+            : "Android VPN lockdown is not enabled.");
+}
+
+static async Task<int> WritePrivacyAuditAsync(
+    AndroidDeviceInventory inventory,
+    IReadOnlyList<string> warnings,
+    string vpnPackage,
+    IReadOnlyList<AndroidPrivacyFinding> findings,
+    string outputDirectory,
+    bool json)
+{
+    var failures = findings.Where(finding => !finding.Ok).ToArray();
+    var audit = new
+    {
+        ok = failures.Length == 0,
+        collectedAtUtc = inventory.CollectedAtUtc,
+        device = inventory.Device,
+        accounts = inventory.Accounts,
+        network = inventory.Network,
+        nordVpnPackage = vpnPackage,
+        findings,
+        remediation = new[]
+        {
+            "Complete NordVPN sign-in and approve Android VPN consent on the tablet.",
+            "Select NordVPN as always-on VPN and enable lockdown after the tunnel is verified.",
+            "Do not treat package presence as proof that a VPN tunnel is active.",
+        },
+        warnings,
+    };
+    var directory = Path.GetFullPath(outputDirectory);
+    Directory.CreateDirectory(directory);
+    var outputPath = Path.Combine(directory, "privacy-audit.json");
+    await File.WriteAllTextAsync(outputPath, JsonSerializer.Serialize(audit, JsonOptions()));
+    if (json)
+        Console.WriteLine(JsonSerializer.Serialize(audit, JsonOptions()));
+    else
+    {
+        Console.WriteLine($"Privacy audit: {(audit.ok ? "PASS" : "ATTENTION REQUIRED")}");
+        foreach (var finding in findings)
+            Console.WriteLine(
+                $"  {(finding.Ok ? "PASS" : "FAIL")} " +
+                $"{finding.Id}: {finding.Message}");
+        Console.WriteLine($"Evidence: {outputPath}");
+        foreach (var warning in warnings)
+            Console.WriteLine($"warning: {warning}");
+    }
+
+    return audit.ok ? 0 : 3;
 }
 
 static void AddFinding(

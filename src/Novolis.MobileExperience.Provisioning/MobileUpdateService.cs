@@ -194,23 +194,39 @@ public sealed class MobileUpdateService
         if (selection.Candidate is null)
             return current;
         if (!current.TrustedForInstall)
-        {
-            return current with
-            {
-                State = "blocked-untrusted-signing-identity",
-                ErrorCode = "signing-identity-not-pinned",
-                ErrorMessage =
-                    "The trust catalog has no approved signing certificate for this application.",
-            };
-        }
+            return BlockUntrustedInstall(current);
 
-        var downloadDirectory = Path.Combine(
-            Path.GetFullPath(options.OutputDirectory),
-            "downloads");
+        var download = await DownloadSelectionArtifactAsync(selection, current, options, cancellationToken)
+            .ConfigureAwait(false);
+        if (download.ErrorReport is not null)
+            return download.ErrorReport;
+
+        var verification = await VerifyDownloadedApkAsync(selection, current, download.Artifact!, cancellationToken)
+            .ConfigureAwait(false);
+        if (verification.ErrorReport is not null)
+            return verification.ErrorReport;
+
+        return await InstallVerifiedApkAsync(selection, current, options, download.Artifact!, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static MobileUpdateApplicationReport BlockUntrustedInstall(MobileUpdateApplicationReport current) =>
+        current with
+        {
+            State = "blocked-untrusted-signing-identity",
+            ErrorCode = "signing-identity-not-pinned",
+            ErrorMessage = "The trust catalog has no approved signing certificate for this application.",
+        };
+
+    private async Task<(MobileUpdateApplicationReport? ErrorReport, DownloadedUpdateArtifact? Artifact)> DownloadSelectionArtifactAsync(
+        Selection selection,
+        MobileUpdateApplicationReport current,
+        MobileUpdateOptions options,
+        CancellationToken cancellationToken)
+    {
+        var downloadDirectory = Path.Combine(Path.GetFullPath(options.OutputDirectory), "downloads");
         Directory.CreateDirectory(downloadDirectory);
-        using var httpClient = CreateGithubHttpClient(
-            TimeSpan.FromMinutes(5),
-            selection.GitHubToken);
+        using var httpClient = CreateGithubHttpClient(TimeSpan.FromMinutes(5), selection.GitHubToken);
         var downloader = new FileArtifactDownloader(
             httpClient,
             new FileArtifactDownloaderOptions
@@ -218,29 +234,45 @@ public sealed class MobileUpdateService
                 DestinationDirectory = downloadDirectory,
                 MaximumBytes = 2L * 1024 * 1024 * 1024,
             });
-
-        DownloadedUpdateArtifact downloaded;
         try
         {
-            downloaded = await downloader.DownloadAsync(
-                    selection.Candidate,
-                    cancellationToken: cancellationToken)
+            var downloaded = await downloader.DownloadAsync(selection.Candidate, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+            return (null, downloaded);
         }
         catch (Exception exception)
         {
-            return current with
+            return (current with
             {
                 State = "download-failed",
                 ErrorCode = "download-failed",
                 ErrorMessage = exception.Message,
-            };
+            }, null);
         }
+    }
 
-        var inspection = await AndroidApkInspector.InspectAsync(
-                downloaded.Path,
-                cancellationToken: cancellationToken)
+    private static async Task<(MobileUpdateApplicationReport? ErrorReport, AndroidApkInspection? Inspection)> VerifyDownloadedApkAsync(
+        Selection selection,
+        MobileUpdateApplicationReport current,
+        DownloadedUpdateArtifact downloaded,
+        CancellationToken cancellationToken)
+    {
+        var inspection = await AndroidApkInspector.InspectAsync(downloaded.Path, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
+        if (IsApkVerificationValid(selection, inspection))
+            return (null, inspection);
+
+        return (current with
+        {
+            State = "blocked-apk-verification",
+            DownloadPath = downloaded.Path,
+            ErrorCode = "apk-verification-failed",
+            ErrorMessage = DescribeApkVerificationFailure(selection, inspection),
+        }, null);
+    }
+
+    private static bool IsApkVerificationValid(Selection selection, AndroidApkInspection inspection)
+    {
         var trustDigests = selection.Trust.SigningCertificateSha256
             .Select(AndroidApkInspector.NormalizeCertificateDigest)
             .Where(digest => digest is not null)
@@ -251,36 +283,46 @@ public sealed class MobileUpdateService
             .Where(abi => !string.IsNullOrWhiteSpace(abi))
             .Select(NormalizeAbi)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var apkAbis = inspection.NativeAbis
-            .Select(NormalizeAbi)
-            .ToArray();
-        var abiCompatible = apkAbis.Length == 0
-            || apkAbis.Any(deviceAbis.Contains);
-        var packageMatches = string.Equals(
-            inspection.PackageName,
-            selection.Application.PackageName,
-            StringComparison.Ordinal);
+        var apkAbis = inspection.NativeAbis.Select(NormalizeAbi).ToArray();
+        var abiCompatible = apkAbis.Length == 0 || apkAbis.Any(deviceAbis.Contains);
+        var packageMatches = string.Equals(inspection.PackageName, selection.Application.PackageName, StringComparison.Ordinal);
         var signingMatches = inspection.SigningCertificateSha256 is not null
             && trustDigests.Contains(inspection.SigningCertificateSha256);
-        if (!inspection.Ok || !packageMatches || !abiCompatible || !signingMatches)
+        return inspection.Ok && packageMatches && abiCompatible && signingMatches;
+    }
+
+    private static string DescribeApkVerificationFailure(Selection selection, AndroidApkInspection inspection)
+    {
+        if (!inspection.Ok)
+            return "APK metadata or signing inspection failed.";
+        if (!string.Equals(inspection.PackageName, selection.Application.PackageName, StringComparison.Ordinal))
         {
-            var reason = !inspection.Ok
-                ? "APK metadata or signing inspection failed."
-                : !packageMatches
-                    ? $"APK package '{inspection.PackageName ?? "unknown"}' did not match " +
-                      $"'{selection.Application.PackageName}'."
-                    : !abiCompatible
-                        ? "APK native ABI did not match the device ABI."
-                        : "APK signing certificate was not pinned in the trust catalog.";
-            return current with
-            {
-                State = "blocked-apk-verification",
-                DownloadPath = downloaded.Path,
-                ErrorCode = "apk-verification-failed",
-                ErrorMessage = reason,
-            };
+            return $"APK package '{inspection.PackageName ?? "unknown"}' did not match " +
+                   $"'{selection.Application.PackageName}'.";
         }
 
+        var apkAbis = inspection.NativeAbis.Select(NormalizeAbi).ToArray();
+        if (apkAbis.Length > 0)
+        {
+            var deviceAbis = selection.DeviceAbiList
+                .Concat([selection.DeviceAbi])
+                .Where(abi => !string.IsNullOrWhiteSpace(abi))
+                .Select(NormalizeAbi)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!apkAbis.Any(deviceAbis.Contains))
+                return "APK native ABI did not match the device ABI.";
+        }
+
+        return "APK signing certificate was not pinned in the trust catalog.";
+    }
+
+    private async Task<MobileUpdateApplicationReport> InstallVerifiedApkAsync(
+        Selection selection,
+        MobileUpdateApplicationReport current,
+        MobileUpdateOptions options,
+        DownloadedUpdateArtifact downloaded,
+        CancellationToken cancellationToken)
+    {
         var install = await new AndroidAppInstaller(_adb).InstallAsync(
                 downloaded.Path,
                 new ApkInstallOptions
@@ -311,6 +353,29 @@ public sealed class MobileUpdateService
         CancellationToken cancellationToken)
     {
         var started = DateTimeOffset.UtcNow;
+        var catalog = await LoadCheckCatalogAsync(options, cancellationToken).ConfigureAwait(false);
+        var applications = FilterCheckApplications(catalog.Catalog, options);
+        var githubToken = await ResolveCheckGitHubTokenAsync(catalog.Sources, options, cancellationToken)
+            .ConfigureAwait(false);
+        var device = await _adb.GetDeviceInfoAsync(options.Serial, cancellationToken).ConfigureAwait(false);
+        using var httpClient = CreateCheckHttpClient();
+        var (reports, selections) = await CheckApplicationsAsync(
+            applications,
+            options,
+            catalog.Sources,
+            catalog.Trust,
+            device,
+            httpClient,
+            githubToken,
+            cancellationToken).ConfigureAwait(false);
+        var warnings = BuildCatalogWarnings(applications, options);
+        return (BuildCheckReport(started, options.AllowDirectGithub, reports, warnings), selections);
+    }
+
+    private async Task<(CatalogDocument Catalog, SourceDocument Sources, TrustDocument Trust)> LoadCheckCatalogAsync(
+        MobileUpdateOptions options,
+        CancellationToken cancellationToken)
+    {
         var catalogDirectory = Path.GetFullPath(options.CatalogDirectory);
         var catalog = await LoadAsync<CatalogDocument>(
                 Path.Combine(catalogDirectory, "applications.json"),
@@ -324,301 +389,417 @@ public sealed class MobileUpdateService
                 Path.Combine(catalogDirectory, "trust.json"),
                 cancellationToken)
             .ConfigureAwait(false);
-        var applications = catalog.Applications
-            .Where(application =>
-                (!options.AutomaticOnly
-                    || string.Equals(
-                        application.Update,
-                        "automatic",
-                        StringComparison.OrdinalIgnoreCase))
-                && (string.IsNullOrWhiteSpace(options.ApplicationId)
-                    || string.Equals(
-                        application.Id,
-                        options.ApplicationId,
-                        StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(
-                        application.UpdateAppId,
-                        options.ApplicationId,
-                        StringComparison.OrdinalIgnoreCase)))
+        return (catalog, sources, trust);
+    }
+
+    private static ApplicationEntry[] FilterCheckApplications(
+        CatalogDocument catalog,
+        MobileUpdateOptions options) =>
+        catalog.Applications
+            .Where(application => MatchesCheckFilters(application, options))
             .ToArray();
-        var warnings = new List<string>();
+
+    private static bool MatchesCheckFilters(ApplicationEntry application, MobileUpdateOptions options) =>
+        (!options.AutomaticOnly
+            || string.Equals(application.Update, "automatic", StringComparison.OrdinalIgnoreCase))
+        && (string.IsNullOrWhiteSpace(options.ApplicationId)
+            || string.Equals(application.Id, options.ApplicationId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(application.UpdateAppId, options.ApplicationId, StringComparison.OrdinalIgnoreCase));
+
+    private static async Task<string?> ResolveCheckGitHubTokenAsync(
+        SourceDocument sources,
+        MobileUpdateOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (!options.AllowDirectGithub)
+            return null;
+        var requiresGitHubCliAuth = sources.Sources.Any(source =>
+            source.Enabled
+            && string.Equals(source.Authentication, "GitHubCli", StringComparison.OrdinalIgnoreCase));
+        return requiresGitHubCliAuth
+            ? await GitHubAuthentication.TryGetTokenAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+    }
+
+    private static HttpClient CreateCheckHttpClient()
+    {
+        var httpClient = CreateGithubHttpClient(TimeSpan.FromSeconds(45));
+        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Novolis-Mobile-Experience");
+        return httpClient;
+    }
+
+    private async Task<(List<MobileUpdateApplicationReport> Reports, List<Selection> Selections)> CheckApplicationsAsync(
+        IReadOnlyList<ApplicationEntry> applications,
+        MobileUpdateOptions options,
+        SourceDocument sources,
+        TrustDocument trust,
+        AndroidDeviceInfo device,
+        HttpClient httpClient,
+        string? githubToken,
+        CancellationToken cancellationToken)
+    {
         var reports = new List<MobileUpdateApplicationReport>();
         var selections = new List<Selection>();
-        var usedDirectGithub = options.AllowDirectGithub;
-        var requiresGitHubCliAuth = options.AllowDirectGithub
-            && sources.Sources.Any(source =>
-                source.Enabled
-                && string.Equals(
-                    source.Authentication,
-                    "GitHubCli",
-                    StringComparison.OrdinalIgnoreCase));
-        var githubToken = requiresGitHubCliAuth
-            ? await GitHubAuthentication.TryGetTokenAsync(cancellationToken)
-                .ConfigureAwait(false)
-            : null;
-        var device = await _adb.GetDeviceInfoAsync(options.Serial, cancellationToken)
-            .ConfigureAwait(false);
-        using var httpClient = CreateGithubHttpClient(TimeSpan.FromSeconds(45));
-        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Novolis-Mobile-Experience");
-
         foreach (var application in applications)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var trustEntry = trust.TrustedApplications.FirstOrDefault(entry =>
-                string.Equals(entry.Id, application.Id, StringComparison.Ordinal)
-                && string.Equals(entry.PackageName, application.PackageName, StringComparison.Ordinal));
-            var trusted = trustEntry is
-            {
-                Status: "approved",
-                SigningCertificateSha256.Count: > 0,
-            };
-            var installed = await _adb.TryGetPackageInfoAsync(
-                    application.PackageName,
-                    options.Serial,
+            var outcome = await CheckApplicationAsync(
+                    application,
+                    options,
+                    sources,
+                    trust,
+                    device,
+                    httpClient,
+                    githubToken,
                     cancellationToken)
                 .ConfigureAwait(false);
-            var installedVersion = installed?.VersionName;
-            var hasInstalled = installed?.IsInstalled == true;
-            if (!hasInstalled && !options.IncludeNotInstalled)
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "not-installed",
-                    trusted,
-                    trustEntry));
-                continue;
-            }
+            reports.Add(outcome.Report);
+            if (outcome.Selection is not null)
+                selections.Add(outcome.Selection);
+        }
 
-            var source = sources.Sources.FirstOrDefault(candidate =>
-                string.Equals(candidate.Id, application.Source, StringComparison.Ordinal));
-            if (source is null)
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "configuration-error",
-                    trusted,
-                    trustEntry,
-                    "source-not-found",
-                    $"Source '{application.Source}' is not defined."));
-                continue;
-            }
+        return (reports, selections);
+    }
 
-            if (!source.Enabled)
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "source-disabled",
-                    trusted,
-                    trustEntry));
-                continue;
-            }
+    private static List<string> BuildCatalogWarnings(
+        IReadOnlyCollection<ApplicationEntry> applications,
+        MobileUpdateOptions options)
+    {
+        if (applications.Count != 0)
+            return [];
+        return
+        [
+            string.IsNullOrWhiteSpace(options.ApplicationId)
+                ? "The application catalog contains no approved applications."
+                : $"No approved application matched '{options.ApplicationId}'.",
+        ];
+    }
 
-            if (!options.AllowDirectGithub)
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "local-mirror-required",
-                    trusted,
-                    trustEntry,
-                    "direct-github-disabled",
-                    "The device profile keeps direct GitHub access disabled. " +
-                    "Configure a local mirror or pass --direct-github explicitly."));
-                continue;
-            }
+    private static MobileUpdateReport BuildCheckReport(
+        DateTimeOffset started,
+        bool usedDirectGithub,
+        IReadOnlyList<MobileUpdateApplicationReport> reports,
+        IReadOnlyList<string> warnings) =>
+        new()
+        {
+            StartedAtUtc = started,
+            CompletedAtUtc = DateTimeOffset.UtcNow,
+            UsedDirectGithub = usedDirectGithub,
+            Ok = reports.All(report => report.State is not "check-failed" and not "configuration-error"),
+            Applications = reports,
+            Warnings = warnings,
+        };
 
-            var usesGitHubCliAuth = string.Equals(
-                source.Authentication,
-                "GitHubCli",
-                StringComparison.OrdinalIgnoreCase);
-            if (!string.Equals(
-                    source.Authentication,
-                    "None",
-                    StringComparison.OrdinalIgnoreCase)
-                && !usesGitHubCliAuth)
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "configuration-error",
-                    trusted,
-                    trustEntry,
-                    "authentication-unsupported",
-                    $"Unsupported GitHub source authentication '{source.Authentication}'."));
-                continue;
-            }
-            if (usesGitHubCliAuth && githubToken is null)
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "check-failed",
-                    trusted,
-                    trustEntry,
-                    "github-authentication-required",
-                    "This private GitHub release source requires an authenticated " +
-                    "GitHub CLI session or GH_TOKEN/GITHUB_TOKEN on the host."));
-                continue;
-            }
+    private async Task<(MobileUpdateApplicationReport Report, Selection? Selection)> CheckApplicationAsync(
+        ApplicationEntry application,
+        MobileUpdateOptions options,
+        SourceDocument sources,
+        TrustDocument trust,
+        AndroidDeviceInfo device,
+        HttpClient httpClient,
+        string? githubToken,
+        CancellationToken cancellationToken)
+    {
+        var (trustEntry, trusted) = ResolveApplicationTrust(trust, application);
+        var installedVersion = await ReadInstalledVersionAsync(application.PackageName, options.Serial, cancellationToken)
+            .ConfigureAwait(false);
+        if (await ShouldReportNotInstalledAsync(application.PackageName, options, cancellationToken).ConfigureAwait(false))
+            return (CreateReport(application, installedVersion, "not-installed", trusted, trustEntry), null);
 
-            var usesReleaseManifest = string.Equals(
-                source.Kind,
-                "GitHubReleases",
-                StringComparison.OrdinalIgnoreCase);
-            var usesReleaseAsset = string.Equals(
-                source.Kind,
-                "GitHubReleaseAssets",
-                StringComparison.OrdinalIgnoreCase);
-            if (!usesReleaseManifest && !usesReleaseAsset)
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "configuration-error",
-                    trusted,
-                    trustEntry,
-                    "source-kind-unsupported",
-                    $"Unsupported update source kind '{source.Kind}'."));
-                continue;
-            }
-            if (usesReleaseAsset
-                && string.IsNullOrWhiteSpace(application.ReleaseAssetName))
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "configuration-error",
-                    trusted,
-                    trustEntry,
-                    "asset-name-missing",
-                    "An asset-only GitHub source requires releaseAssetName."));
-                continue;
-            }
+        var source = FindApplicationSource(sources, application);
+        if (source is null)
+        {
+            return (CreateReport(
+                application,
+                installedVersion,
+                "configuration-error",
+                trusted,
+                trustEntry,
+                "source-not-found",
+                $"Source '{application.Source}' is not defined."), null);
+        }
 
-            var repository = ParseRepository(source.Repository);
-            if (repository is null
-                || !Enum.TryParse<RegistryChannel>(
-                    source.Channel,
-                    ignoreCase: true,
-                    out var channel))
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    "configuration-error",
-                    trusted,
-                    trustEntry,
-                    "source-invalid",
-                    "The source repository or channel is invalid."));
-                continue;
-            }
+        var sourceGate = TryCreateSourceGateReport(application, installedVersion, trusted, trustEntry, source, options, githubToken);
+        if (sourceGate is not null)
+            return (sourceGate, null);
 
-            var currentVersion = NormalizeVersion(installedVersion);
-            var requestedChannel = string.IsNullOrWhiteSpace(application.Channel)
-                ? source.Channel
-                : application.Channel;
-            var request = new UpdateRequest
-            {
-                AppId = application.UpdateAppId,
-                Repository = new Uri($"https://github.com/{repository.Owner}/{repository.Name}"),
-                Channel = Enum.TryParse<RegistryChannel>(
-                    requestedChannel,
-                    ignoreCase: true,
-                    out var applicationChannel)
-                    ? applicationChannel
-                    : channel,
-                CurrentVersion = currentVersion,
-                Platform = UpdatePlatform.Android,
-                ArtifactKind = UpdateArtifactKind.AndroidApk,
-            };
-            var statePath = Path.Combine(
-                Path.GetFullPath(options.OutputDirectory),
-                "state",
-                SafeFileName(application.Id) + ".json");
-            IAutoUpdateSource sourceClient = usesReleaseAsset
-                ? new GitHubReleaseAssetUpdateSource(
-                    httpClient,
-                    repository,
-                    application.ReleaseAssetName!,
-                    "Novolis-Mobile-Experience",
-                    githubToken)
-                : new GitHubUpdateSource(
-                    httpClient,
-                    new GitHubUpdateSourceOptions
-                    {
-                        Repository = repository,
-                        UserAgent = "Novolis-Mobile-Experience",
-                    });
-            await using var coordinator = new UpdateCoordinator(
-                request,
-                sourceClient,
-                new JsonUpdateStateStore(statePath),
-                new FileArtifactDownloader(
-                    httpClient,
-                    new FileArtifactDownloaderOptions
-                    {
-                        DestinationDirectory = Path.Combine(
-                            Path.GetFullPath(options.OutputDirectory),
-                            "downloads"),
-                    }));
-            var snapshot = await coordinator.CheckAsync(
-                    force: true,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            if (snapshot.Candidate is null)
-            {
-                reports.Add(CreateReport(
-                    application,
-                    installedVersion,
-                    snapshot.ErrorCode is null ? "up-to-date" : "check-failed",
-                    trusted,
-                    trustEntry,
-                    snapshot.ErrorCode,
-                    snapshot.ErrorMessage));
-                continue;
-            }
+        var sourceConfig = TryResolveUpdateSource(application, installedVersion, trusted, trustEntry, source);
+        if (sourceConfig.ErrorReport is not null)
+            return (sourceConfig.ErrorReport, null);
 
-            var candidate = snapshot.Candidate;
-            var report = CreateReport(
+        return await CompleteCoordinatorCheckAsync(
+            application,
+            options,
+            source,
+            sourceConfig,
+            installedVersion,
+            trustEntry,
+            trusted,
+            device,
+            httpClient,
+            githubToken,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static (TrustEntry? TrustEntry, bool Trusted) ResolveApplicationTrust(
+        TrustDocument trust,
+        ApplicationEntry application)
+    {
+        var trustEntry = trust.TrustedApplications.FirstOrDefault(entry =>
+            string.Equals(entry.Id, application.Id, StringComparison.Ordinal)
+            && string.Equals(entry.PackageName, application.PackageName, StringComparison.Ordinal));
+        var trusted = trustEntry is { Status: "approved", SigningCertificateSha256.Count: > 0 };
+        return (trustEntry, trusted);
+    }
+
+    private async Task<string?> ReadInstalledVersionAsync(
+        string packageName,
+        string? serial,
+        CancellationToken cancellationToken)
+    {
+        var installed = await _adb.TryGetPackageInfoAsync(packageName, serial, cancellationToken).ConfigureAwait(false);
+        return installed?.VersionName;
+    }
+
+    private async Task<bool> ShouldReportNotInstalledAsync(
+        string packageName,
+        MobileUpdateOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (options.IncludeNotInstalled)
+            return false;
+        var installed = await _adb.TryGetPackageInfoAsync(packageName, options.Serial, cancellationToken)
+            .ConfigureAwait(false);
+        return installed?.IsInstalled != true;
+    }
+
+    private static SourceEntry? FindApplicationSource(SourceDocument sources, ApplicationEntry application) =>
+        sources.Sources.FirstOrDefault(candidate =>
+            string.Equals(candidate.Id, application.Source, StringComparison.Ordinal));
+
+    private async Task<(MobileUpdateApplicationReport Report, Selection? Selection)> CompleteCoordinatorCheckAsync(
+        ApplicationEntry application,
+        MobileUpdateOptions options,
+        SourceEntry source,
+        (MobileUpdateApplicationReport? ErrorReport, GitHubRepository Repository, RegistryChannel Channel, bool UsesReleaseAsset) sourceConfig,
+        string? installedVersion,
+        TrustEntry? trustEntry,
+        bool trusted,
+        AndroidDeviceInfo device,
+        HttpClient httpClient,
+        string? githubToken,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = await RunCoordinatorCheckAsync(
+                application,
+                options,
+                source,
+                sourceConfig,
+                installedVersion,
+                httpClient,
+                githubToken,
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (snapshot.Candidate is null)
+        {
+            return (CreateReport(
+                application,
+                installedVersion,
+                snapshot.ErrorCode is null ? "up-to-date" : "check-failed",
+                trusted,
+                trustEntry,
+                snapshot.ErrorCode,
+                snapshot.ErrorMessage), null);
+        }
+
+        return (
+            CreateReport(
                 application,
                 installedVersion,
                 trusted ? "available" : "available-untrusted",
                 trusted,
                 trustEntry,
-                candidate: candidate);
-            reports.Add(report);
-            selections.Add(
-                new Selection(
-                    application,
-                    trustEntry ?? new TrustEntry(),
-                    candidate,
-                    device.Abi ?? "",
-                    (device.AbiList ?? "")
-                        .Split(
-                            [',', ' ', ';'],
-                            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-                    githubToken));
+                candidate: snapshot.Candidate),
+            CreateSelection(application, trustEntry, snapshot.Candidate, device, githubToken));
+    }
+
+    private static Selection CreateSelection(
+        ApplicationEntry application,
+        TrustEntry? trustEntry,
+        UpdateReleaseCandidate candidate,
+        AndroidDeviceInfo device,
+        string? githubToken) =>
+        new(
+            application,
+            trustEntry ?? new TrustEntry(),
+            candidate,
+            device.Abi ?? "",
+            (device.AbiList ?? "")
+                .Split([',', ' ', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+            githubToken);
+
+    private static MobileUpdateApplicationReport? TryCreateSourceGateReport(
+        ApplicationEntry application,
+        string? installedVersion,
+        bool trusted,
+        TrustEntry? trustEntry,
+        SourceEntry source,
+        MobileUpdateOptions options,
+        string? githubToken)
+    {
+        if (!source.Enabled)
+            return CreateReport(application, installedVersion, "source-disabled", trusted, trustEntry);
+        if (!options.AllowDirectGithub)
+        {
+            return CreateReport(
+                application,
+                installedVersion,
+                "local-mirror-required",
+                trusted,
+                trustEntry,
+                "direct-github-disabled",
+                "The device profile keeps direct GitHub access disabled. " +
+                "Configure a local mirror or pass --direct-github explicitly.");
         }
 
-        if (applications.Length == 0)
-            warnings.Add(
-                string.IsNullOrWhiteSpace(options.ApplicationId)
-                    ? "The application catalog contains no approved applications."
-                    : $"No approved application matched '{options.ApplicationId}'.");
-        var reportResult = new MobileUpdateReport
+        var usesGitHubCliAuth = string.Equals(source.Authentication, "GitHubCli", StringComparison.OrdinalIgnoreCase);
+        if (!string.Equals(source.Authentication, "None", StringComparison.OrdinalIgnoreCase)
+            && !usesGitHubCliAuth)
         {
-            StartedAtUtc = started,
-            CompletedAtUtc = DateTimeOffset.UtcNow,
-            UsedDirectGithub = usedDirectGithub,
-            Ok = reports.All(report =>
-                report.State is not "check-failed" and not "configuration-error"),
-            Applications = reports,
-            Warnings = warnings,
+            return CreateReport(
+                application,
+                installedVersion,
+                "configuration-error",
+                trusted,
+                trustEntry,
+                "authentication-unsupported",
+                $"Unsupported GitHub source authentication '{source.Authentication}'.");
+        }
+
+        if (usesGitHubCliAuth && githubToken is null)
+        {
+            return CreateReport(
+                application,
+                installedVersion,
+                "check-failed",
+                trusted,
+                trustEntry,
+                "github-authentication-required",
+                "This private GitHub release source requires an authenticated " +
+                "GitHub CLI session or GH_TOKEN/GITHUB_TOKEN on the host.");
+        }
+
+        return null;
+    }
+
+    private static (MobileUpdateApplicationReport? ErrorReport, GitHubRepository Repository, RegistryChannel Channel, bool UsesReleaseAsset) TryResolveUpdateSource(
+        ApplicationEntry application,
+        string? installedVersion,
+        bool trusted,
+        TrustEntry? trustEntry,
+        SourceEntry source)
+    {
+        var usesReleaseManifest = string.Equals(source.Kind, "GitHubReleases", StringComparison.OrdinalIgnoreCase);
+        var usesReleaseAsset = string.Equals(source.Kind, "GitHubReleaseAssets", StringComparison.OrdinalIgnoreCase);
+        if (!usesReleaseManifest && !usesReleaseAsset)
+        {
+            return (CreateReport(
+                application,
+                installedVersion,
+                "configuration-error",
+                trusted,
+                trustEntry,
+                "source-kind-unsupported",
+                $"Unsupported update source kind '{source.Kind}'."), default!, default, false);
+        }
+
+        if (usesReleaseAsset && string.IsNullOrWhiteSpace(application.ReleaseAssetName))
+        {
+            return (CreateReport(
+                application,
+                installedVersion,
+                "configuration-error",
+                trusted,
+                trustEntry,
+                "asset-name-missing",
+                "An asset-only GitHub source requires releaseAssetName."), default!, default, false);
+        }
+
+        var repository = ParseRepository(source.Repository);
+        if (repository is null
+            || !Enum.TryParse<RegistryChannel>(source.Channel, ignoreCase: true, out var channel))
+        {
+            return (CreateReport(
+                application,
+                installedVersion,
+                "configuration-error",
+                trusted,
+                trustEntry,
+                "source-invalid",
+                "The source repository or channel is invalid."), default!, default, false);
+        }
+
+        return (null, repository, channel, usesReleaseAsset);
+    }
+
+    private async Task<UpdateSnapshot> RunCoordinatorCheckAsync(
+        ApplicationEntry application,
+        MobileUpdateOptions options,
+        SourceEntry source,
+        (MobileUpdateApplicationReport? ErrorReport, GitHubRepository Repository, RegistryChannel Channel, bool UsesReleaseAsset) sourceConfig,
+        string? installedVersion,
+        HttpClient httpClient,
+        string? githubToken,
+        CancellationToken cancellationToken)
+    {
+        var repository = sourceConfig.Repository;
+        var channel = sourceConfig.Channel;
+        var currentVersion = NormalizeVersion(installedVersion);
+        var requestedChannel = string.IsNullOrWhiteSpace(application.Channel)
+            ? source.Channel
+            : application.Channel;
+        var request = new UpdateRequest
+        {
+            AppId = application.UpdateAppId,
+            Repository = new Uri($"https://github.com/{repository.Owner}/{repository.Name}"),
+            Channel = Enum.TryParse<RegistryChannel>(requestedChannel, ignoreCase: true, out var applicationChannel)
+                ? applicationChannel
+                : channel,
+            CurrentVersion = currentVersion,
+            Platform = UpdatePlatform.Android,
+            ArtifactKind = UpdateArtifactKind.AndroidApk,
         };
-        return (reportResult, selections);
+        var statePath = Path.Combine(
+            Path.GetFullPath(options.OutputDirectory),
+            "state",
+            SafeFileName(application.Id) + ".json");
+        IAutoUpdateSource sourceClient = sourceConfig.UsesReleaseAsset
+            ? new GitHubReleaseAssetUpdateSource(
+                httpClient,
+                repository,
+                application.ReleaseAssetName!,
+                "Novolis-Mobile-Experience",
+                githubToken)
+            : new GitHubUpdateSource(
+                httpClient,
+                new GitHubUpdateSourceOptions
+                {
+                    Repository = repository,
+                    UserAgent = "Novolis-Mobile-Experience",
+                });
+        await using var coordinator = new UpdateCoordinator(
+            request,
+            sourceClient,
+            new JsonUpdateStateStore(statePath),
+            new FileArtifactDownloader(
+                httpClient,
+                new FileArtifactDownloaderOptions
+                {
+                    DestinationDirectory = Path.Combine(
+                        Path.GetFullPath(options.OutputDirectory),
+                        "downloads"),
+                }));
+        return await coordinator.CheckAsync(force: true, cancellationToken).ConfigureAwait(false);
     }
 
     private static MobileUpdateApplicationReport CreateReport(

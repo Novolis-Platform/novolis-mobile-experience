@@ -26,180 +26,204 @@ public static class AndroidCleanupExecutor
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
 
-        var backupDirectory = Path.Combine(
-            Path.GetFullPath(outputDirectory),
-            "apk-backup");
+        var backupDirectory = Path.Combine(Path.GetFullPath(outputDirectory), "apk-backup");
         Directory.CreateDirectory(backupDirectory);
+        var state = new CleanupExecutionState();
+        var backupFailure = await BackupRemovalsAsync(
+            adb,
+            plan,
+            backupDirectory,
+            serial,
+            state,
+            cancellationToken).ConfigureAwait(false);
+        if (backupFailure is not null)
+            return backupFailure;
 
-        var backups = new List<string>();
-        var systemImageEvidence = new List<AndroidSystemImageEvidence>();
-        var removedDeviceAdminComponents = new List<string>();
+        var adminFailure = await RemoveDeviceAdminsAsync(adb, plan, serial, state, cancellationToken)
+            .ConfigureAwait(false);
+        if (adminFailure is not null)
+            return adminFailure;
+
+        var removalFailure = await ApplyPackageRemovalsAsync(adb, plan, serial, state, cancellationToken)
+            .ConfigureAwait(false);
+        if (removalFailure is not null)
+            return removalFailure;
+
+        return state.ToSuccessResult();
+    }
+
+    private sealed class CleanupExecutionState
+    {
+        public List<string> Backups { get; } = [];
+        public List<AndroidSystemImageEvidence> SystemImageEvidence { get; } = [];
+        public List<string> RemovedDeviceAdminComponents { get; } = [];
+        public List<string> RemovedPackages { get; } = [];
+
+        public AndroidCleanupExecution ToSuccessResult() =>
+            new()
+            {
+                Ok = true,
+                Backups = Backups,
+                SystemImageEvidence = SystemImageEvidence,
+                RemovedDeviceAdminComponents = RemovedDeviceAdminComponents,
+                RemovedPackages = RemovedPackages,
+            };
+
+        public AndroidCleanupExecution ToFailure(string failure) =>
+            new()
+            {
+                Backups = Backups,
+                SystemImageEvidence = SystemImageEvidence,
+                RemovedDeviceAdminComponents = RemovedDeviceAdminComponents,
+                RemovedPackages = RemovedPackages,
+                Failure = failure,
+            };
+    }
+
+    private static async Task<AndroidCleanupExecution?> BackupRemovalsAsync(
+        AndroidDebugBridge adb,
+        AndroidCleanupPlan plan,
+        string backupDirectory,
+        string? serial,
+        CleanupExecutionState state,
+        CancellationToken cancellationToken)
+    {
         foreach (var decision in plan.Removals)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(decision.Package.ApkPath))
-            {
-                if (CanUseSystemImageRecovery(decision))
-                {
-                    systemImageEvidence.Add(
-                        await WriteSystemImageEvidenceAsync(
-                                backupDirectory,
-                                decision,
-                                "PackageManager did not report an APK path.",
-                                cancellationToken)
-                            .ConfigureAwait(false));
-                    continue;
-                }
-
-                return new AndroidCleanupExecution
-                {
-                    SystemImageEvidence = systemImageEvidence,
-                    RemovedDeviceAdminComponents = removedDeviceAdminComponents,
-                    Failure =
-                        $"Cannot safely remove {decision.Package.PackageName}: " +
-                        "PackageManager did not report an APK path.",
-                };
-            }
-
-            var backupPath = Path.Combine(
-                backupDirectory,
-                $"{decision.Package.PackageName}.apk");
-            var backup = await adb.PullAsync(
-                    decision.Package.ApkPath,
-                    backupPath,
-                    serial,
-                    cancellationToken)
+            var failure = await BackupRemovalAsync(adb, decision, backupDirectory, serial, state, cancellationToken)
                 .ConfigureAwait(false);
-            if (!backup.Ok || !File.Exists(backupPath))
-            {
-                if (CanUseSystemImageRecovery(decision))
-                {
-                    systemImageEvidence.Add(
-                        await WriteSystemImageEvidenceAsync(
-                                backupDirectory,
-                                decision,
-                                backup.Message,
-                                cancellationToken)
-                            .ConfigureAwait(false));
-                    continue;
-                }
-
-                return new AndroidCleanupExecution
-                {
-                    Backups = backups,
-                    SystemImageEvidence = systemImageEvidence,
-                    RemovedDeviceAdminComponents = removedDeviceAdminComponents,
-                    Failure =
-                        $"Cannot safely remove {decision.Package.PackageName}: " +
-                        $"APK backup failed ({backup.Message}).",
-                };
-            }
-
-            var fileInfo = new FileInfo(backupPath);
-            if (fileInfo.Length == 0)
-            {
-                if (CanUseSystemImageRecovery(decision))
-                {
-                    systemImageEvidence.Add(
-                        await WriteSystemImageEvidenceAsync(
-                                backupDirectory,
-                                decision,
-                                "APK backup was empty.",
-                                cancellationToken)
-                            .ConfigureAwait(false));
-                    continue;
-                }
-
-                return new AndroidCleanupExecution
-                {
-                    Backups = backups,
-                    SystemImageEvidence = systemImageEvidence,
-                    RemovedDeviceAdminComponents = removedDeviceAdminComponents,
-                    Failure =
-                        $"Cannot safely remove {decision.Package.PackageName}: " +
-                        "APK backup was empty.",
-                };
-            }
-
-            await WriteHashAsync(backupPath, cancellationToken).ConfigureAwait(false);
-            backups.Add(backupPath);
+            if (failure is not null)
+                return state.ToFailure(failure);
         }
 
+        return null;
+    }
+
+    private static async Task<string?> BackupRemovalAsync(
+        AndroidDebugBridge adb,
+        AndroidCleanupDecision decision,
+        string backupDirectory,
+        string? serial,
+        CleanupExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(decision.Package.ApkPath))
+            return await RecordMissingApkPathAsync(backupDirectory, decision, state, cancellationToken)
+                .ConfigureAwait(false);
+
+        var backupPath = Path.Combine(backupDirectory, $"{decision.Package.PackageName}.apk");
+        var backup = await adb.PullAsync(decision.Package.ApkPath, backupPath, serial, cancellationToken)
+            .ConfigureAwait(false);
+        if (!backup.Ok || !File.Exists(backupPath))
+            return await RecordBackupFailureAsync(backupDirectory, decision, state, backup.Message, cancellationToken)
+                .ConfigureAwait(false);
+        if (new FileInfo(backupPath).Length == 0)
+            return await RecordBackupFailureAsync(backupDirectory, decision, state, "APK backup was empty.", cancellationToken)
+                .ConfigureAwait(false);
+
+        await WriteHashAsync(backupPath, cancellationToken).ConfigureAwait(false);
+        state.Backups.Add(backupPath);
+        return null;
+    }
+
+    private static async Task<string?> RecordMissingApkPathAsync(
+        string backupDirectory,
+        AndroidCleanupDecision decision,
+        CleanupExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (CanUseSystemImageRecovery(decision))
+        {
+            state.SystemImageEvidence.Add(
+                await WriteSystemImageEvidenceAsync(
+                        backupDirectory,
+                        decision,
+                        "PackageManager did not report an APK path.",
+                        cancellationToken)
+                    .ConfigureAwait(false));
+            return null;
+        }
+
+        return $"Cannot safely remove {decision.Package.PackageName}: PackageManager did not report an APK path.";
+    }
+
+    private static async Task<string?> RecordBackupFailureAsync(
+        string backupDirectory,
+        AndroidCleanupDecision decision,
+        CleanupExecutionState state,
+        string message,
+        CancellationToken cancellationToken)
+    {
+        if (CanUseSystemImageRecovery(decision))
+        {
+            state.SystemImageEvidence.Add(
+                await WriteSystemImageEvidenceAsync(backupDirectory, decision, message, cancellationToken)
+                    .ConfigureAwait(false));
+            return null;
+        }
+
+        return $"Cannot safely remove {decision.Package.PackageName}: APK backup failed ({message}).";
+    }
+
+    private static async Task<AndroidCleanupExecution?> RemoveDeviceAdminsAsync(
+        AndroidDebugBridge adb,
+        AndroidCleanupPlan plan,
+        string? serial,
+        CleanupExecutionState state,
+        CancellationToken cancellationToken)
+    {
         foreach (var component in plan.Profile.ActiveDeviceAdminComponentsToRemove)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var deviceAdminRemoval = await RemoveActiveDeviceAdminAsync(
-                    adb,
-                    component,
-                    serial,
-                    cancellationToken)
+            var deviceAdminRemoval = await RemoveActiveDeviceAdminAsync(adb, component, serial, cancellationToken)
                 .ConfigureAwait(false);
             if (!deviceAdminRemoval.Ok)
-            {
-                return new AndroidCleanupExecution
-                {
-                    Backups = backups,
-                    SystemImageEvidence = systemImageEvidence,
-                    RemovedDeviceAdminComponents = removedDeviceAdminComponents,
-                    Failure = deviceAdminRemoval.Message,
-                };
-            }
-
-            if (deviceAdminRemoval.Message.StartsWith(
-                    "Removed ",
-                    StringComparison.Ordinal))
-            {
-                removedDeviceAdminComponents.Add(component);
-            }
+                return state.ToFailure(deviceAdminRemoval.Message);
+            if (deviceAdminRemoval.Message.StartsWith("Removed ", StringComparison.Ordinal))
+                state.RemovedDeviceAdminComponents.Add(component);
         }
 
-        var removedPackages = new List<string>();
+        return null;
+    }
+
+    private static async Task<AndroidCleanupExecution?> ApplyPackageRemovalsAsync(
+        AndroidDebugBridge adb,
+        AndroidCleanupPlan plan,
+        string? serial,
+        CleanupExecutionState state,
+        CancellationToken cancellationToken)
+    {
         foreach (var decision in plan.Removals)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var removal = decision.Operation switch
-            {
-                "uninstall" => await adb.UninstallAsync(
-                        decision.Package.PackageName,
-                        serial,
-                        cancellationToken)
-                    .ConfigureAwait(false),
-                "remove-for-user" => await RemoveForUserAsync(
-                        adb,
-                        decision.Package.PackageName,
-                        serial,
-                        cancellationToken)
-                    .ConfigureAwait(false),
-                _ => AdbOperationResult.Fail(
-                    "package-removal",
-                    $"Unsupported cleanup operation '{decision.Operation}'."),
-            };
+            var removal = await ExecuteRemovalOperationAsync(adb, decision, serial, cancellationToken)
+                .ConfigureAwait(false);
             if (!removal.Ok)
             {
-                return new AndroidCleanupExecution
-                {
-                    Backups = backups,
-                    SystemImageEvidence = systemImageEvidence,
-                    RemovedDeviceAdminComponents = removedDeviceAdminComponents,
-                    RemovedPackages = removedPackages,
-                    Failure =
-                        $"Package removal failed for {decision.Package.PackageName}: " +
-                        removal.Message,
-                };
+                return state.ToFailure(
+                    $"Package removal failed for {decision.Package.PackageName}: {removal.Message}");
             }
 
-            removedPackages.Add(decision.Package.PackageName);
+            state.RemovedPackages.Add(decision.Package.PackageName);
         }
 
-        return new AndroidCleanupExecution
-        {
-            Ok = true,
-            Backups = backups,
-            SystemImageEvidence = systemImageEvidence,
-            RemovedDeviceAdminComponents = removedDeviceAdminComponents,
-            RemovedPackages = removedPackages,
-        };
+        return null;
     }
+
+    private static Task<AdbOperationResult> ExecuteRemovalOperationAsync(
+        AndroidDebugBridge adb,
+        AndroidCleanupDecision decision,
+        string? serial,
+        CancellationToken cancellationToken) =>
+        decision.Operation switch
+        {
+            "uninstall" => adb.UninstallAsync(decision.Package.PackageName, serial, cancellationToken),
+            "remove-for-user" => RemoveForUserAsync(adb, decision.Package.PackageName, serial, cancellationToken),
+            _ => Task.FromResult(AdbOperationResult.Fail(
+                "package-removal",
+                $"Unsupported cleanup operation '{decision.Operation}'.")),
+        };
 
     private static bool CanUseSystemImageRecovery(AndroidCleanupDecision decision) =>
         decision.Package.IsSystem
